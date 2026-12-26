@@ -1,0 +1,62 @@
+name: Convert GTA VC Models & Textures
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify model.zip exists
+        run: |
+          if [ ! -f "model.zip" ]; then
+            echo "::error::model.zip not found in repository root. Please place model.zip in the repository root before running the workflow."
+            exit 1
+          fi
+          echo "model.zip found: $(du -h model.zip | cut -f1)"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run converter
+        run: |
+          python converter.py --input model.zip --output ViceCity_Nextgen_GLB_PNG.zip
+
+      - name: Verify output ZIP exists
+        run: |
+          if [ ! -f "ViceCity_Nextgen_GLB_PNG.zip" ]; then
+            echo "::error::ViceCity_Nextgen_GLB_PNG.zip was not produced by converter.py"
+            exit 1
+          fi
+          ls -lh ViceCity_Nextgen_GLB_PNG.zip
+
+      - name: Upload output ZIP as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ViceCity_Nextgen_GLB_PNG
+          path: ViceCity_Nextgen_GLB_PNG.zip
+          retention-days: 30
+
+      - name: Upload reports (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conversion-reports
+          path: |
+            Reports/
+            conversion_log.txt
+          retention-days: 30
+          if-no-files-found: ignore
