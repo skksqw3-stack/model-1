@@ -1,0 +1,8 @@
+
+with the folder layout shown in the project specification.
+
+## Usage (local)
+
+```bash
+pip install -r requirements.txt
+python converter.py --input model.zip --output ViceCity_Nextgen_GLB_PNG.zip
