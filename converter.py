@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-GTA Vice City Nextgen Converter
+GTA Vice City Nextgen Converter — AUTO-DIAGNOSTIC VERSION
 - WDR -> GLB
-- WTD -> PNG  (with a real RenderWare WTD parser: DXT1/2/3/4/5 + 1555 + 565 + 4444 + 8888 + 8-bit palette)
+- WTD -> PNG (with multi-strategy parser + diagnostic hex dump on failure)
 """
 
 import argparse
@@ -44,38 +44,24 @@ REQUIRED_DIRS = [
 WDR_EXT, WTD_EXT, WBS_EXT, WFT_EXT = ".wdr", ".wtd", ".wbs", ".wft"
 
 # RenderWare chunk IDs
-RW_EXTENSION = 0x03
-RW_TEXTURE_DICTIONARY = 0x16
-RW_TEXTURE_NATIVE = 0x15
 RW_STRUCT = 0x01
+RW_EXTENSION = 0x03
+RW_TEXTURE_NATIVE = 0x15
+RW_TEXTURE_DICTIONARY = 0x16
 
-# D3D texture formats inside TextureNative
-D3D_FMT_UNKNOWN = 0
-D3D_FMT_R8G8B8 = 20
+# D3D pixel formats
 D3D_FMT_A8R8G8B8 = 21
 D3D_FMT_X8R8G8B8 = 22
 D3D_FMT_R5G6B5 = 23
-D3D_FMT_X1R5G5B5 = 24
 D3D_FMT_A1R5G5B5 = 25
 D3D_FMT_A4R4G4B4 = 26
-D3D_FMT_R3G3B2 = 27
+D3D_FMT_R8G8B8 = 20
 D3D_FMT_A8 = 28
-D3D_FMT_A8R3G3B2 = 29
-D3D_FMT_X4R4G4B4 = 30
-D3D_FMT_A8P8 = 39
-D3D_FMT_A8L8 = 40
-D3D_FMT_A4L4 = 41
-D3D_FMT_U8V8 = 50
-D3D_FMT_DXT1 = 0x31545844   # "DXT1"
-D3D_FMT_DXT2 = 0x32545844   # "DXT2"
-D3D_FMT_DXT3 = 0x33545844   # "DXT3"
-D3D_FMT_DXT4 = 0x34545844   # "DXT4"
-D3D_FMT_DXT5 = 0x35545844   # "DXT5"
-D3D_FMT_1555 = 0x55545844   # "XV55"? not standard; handled below
-D3D_FMT_8888 = 0x88885844   # "X888"
-D3D_FMT_4444 = 0x44445844   # "X444"
-D3D_FMT_1555_ALT = 0x55555844  # "XV55"
-D3D_FMT_565_ALT = 0x35355844   # "XV35"
+D3D_FMT_DXT1 = 0x31545844
+D3D_FMT_DXT2 = 0x32545844
+D3D_FMT_DXT3 = 0x33545844
+D3D_FMT_DXT4 = 0x34545844
+D3D_FMT_DXT5 = 0x35545844
 
 
 # ---------------------------------------------------------------------------
@@ -105,8 +91,12 @@ def unique_path(path: Path) -> Path:
         i += 1
 
 
+def hexdump(data: bytes, n: int = 32) -> str:
+    return " ".join(f"{b:02X}" for b in data[:n])
+
+
 # ---------------------------------------------------------------------------
-# DXT decoders (software, pure Python + numpy)
+# DXT decoders
 # ---------------------------------------------------------------------------
 
 def _c565(c: int) -> Tuple[int, int, int, int]:
@@ -120,15 +110,11 @@ def _c565(c: int) -> Tuple[int, int, int, int]:
 
 
 def decode_dxt1_block(block: bytes, out: bytearray, w: int, bx: int, by: int) -> None:
+    if len(block) < 8:
+        return
     c0, c1, bits = struct.unpack_from("<HHI", block, 0)
-    p0 = _c565(c0)
-    p1 = _c565(c1)
-    palette = [p0, p1]
+    p0, p1 = _c565(c0), _c565(c1)
     if c0 > c1:
-        palette.append(tuple((2 * p0[i] + p1[i]) // 3 for i in range(4)))
-        palette.append(tuple((p0[i] + 2 * p1[i]) // 3 for i in range(4)))
-        alpha_idx_3 = (0, 0, 0, 255)
-        alpha_idx_2 = (0, 0, 0, 255)
         palette = [p0, p1,
                    ((2 * p0[0] + p1[0]) // 3, (2 * p0[1] + p1[1]) // 3,
                     (2 * p0[2] + p1[2]) // 3, 255),
@@ -140,8 +126,7 @@ def decode_dxt1_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
                     (p0[2] + p1[2]) // 2, 255),
                    (0, 0, 0, 0)]
     for i in range(16):
-        x = bx + (i & 3)
-        y = by + (i >> 2)
+        x, y = bx + (i & 3), by + (i >> 2)
         if x >= w:
             continue
         idx = (bits >> (2 * i)) & 3
@@ -151,20 +136,18 @@ def decode_dxt1_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
 
 
 def decode_dxt3_block(block: bytes, out: bytearray, w: int, bx: int, by: int) -> None:
+    if len(block) < 16:
+        return
     alpha_bits = struct.unpack_from("<Q", block, 0)[0]
-    color = block[8:16]
-    c0, c1, bits = struct.unpack_from("<HHI", color, 0)
+    c0, c1, bits = struct.unpack_from("<HHI", block, 8)
     p0, p1 = _c565(c0), _c565(c1)
-    palette = [
-        p0, p1,
-        ((2 * p0[0] + p1[0]) // 3, (2 * p0[1] + p1[1]) // 3,
-         (2 * p0[2] + p1[2]) // 3, 255),
-        ((p0[0] + 2 * p1[0]) // 3, (p0[1] + 2 * p1[1]) // 3,
-         (p0[2] + 2 * p1[2]) // 3, 255),
-    ]
+    palette = [p0, p1,
+               ((2 * p0[0] + p1[0]) // 3, (2 * p0[1] + p1[1]) // 3,
+                (2 * p0[2] + p1[2]) // 3, 255),
+               ((p0[0] + 2 * p1[0]) // 3, (p0[1] + 2 * p1[1]) // 3,
+                (p0[2] + 2 * p1[2]) // 3, 255)]
     for i in range(16):
-        x = bx + (i & 3)
-        y = by + (i >> 2)
+        x, y = bx + (i & 3), by + (i >> 2)
         if x >= w:
             continue
         idx = (bits >> (2 * i)) & 3
@@ -176,19 +159,17 @@ def decode_dxt3_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
 
 
 def decode_dxt5_block(block: bytes, out: bytearray, w: int, bx: int, by: int) -> None:
+    if len(block) < 16:
+        return
     a0, a1 = block[0], block[1]
     alpha_bits = int.from_bytes(block[2:8], "little")
-    color = block[8:16]
-    c0, c1, bits = struct.unpack_from("<HHI", color, 0)
+    c0, c1, bits = struct.unpack_from("<HHI", block, 8)
     p0, p1 = _c565(c0), _c565(c1)
-    palette = [
-        p0, p1,
-        ((2 * p0[0] + p1[0]) // 3, (2 * p0[1] + p1[1]) // 3,
-         (2 * p0[2] + p1[2]) // 3, 255),
-        ((p0[0] + 2 * p1[0]) // 3, (p0[1] + 2 * p1[1]) // 3,
-         (p0[2] + 2 * p1[2]) // 3, 255),
-    ]
-    # build alpha palette
+    palette = [p0, p1,
+               ((2 * p0[0] + p1[0]) // 3, (2 * p0[1] + p1[1]) // 3,
+                (2 * p0[2] + p1[2]) // 3, 255),
+               ((p0[0] + 2 * p1[0]) // 3, (p0[1] + 2 * p1[1]) // 3,
+                (p0[2] + 2 * p1[2]) // 3, 255)]
     if a0 > a1:
         apal = [a0, a1,
                 (6 * a0 + 1 * a1) // 7, (5 * a0 + 2 * a1) // 7,
@@ -200,8 +181,7 @@ def decode_dxt5_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
                 (2 * a0 + 3 * a1) // 5, (1 * a0 + 4 * a1) // 5,
                 0, 255]
     for i in range(16):
-        x = bx + (i & 3)
-        y = by + (i >> 2)
+        x, y = bx + (i & 3), by + (i >> 2)
         if x >= w:
             continue
         idx = (bits >> (2 * i)) & 3
@@ -213,7 +193,6 @@ def decode_dxt5_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
 
 
 def decode_dxt(data: bytes, w: int, h: int, fmt: str) -> bytes:
-    """Return RGBA bytes for the whole image."""
     out = bytearray(w * h * 4)
     block_size = 8 if fmt == "dxt1" else 16
     blocks_x = (w + 3) // 4
@@ -232,15 +211,9 @@ def decode_dxt(data: bytes, w: int, h: int, fmt: str) -> bytes:
     return bytes(out)
 
 
-# ---------------------------------------------------------------------------
-# Uncompressed pixel decoders
-# ---------------------------------------------------------------------------
-
 def decode_uncompressed(data: bytes, w: int, h: int, fmt: int) -> bytes:
-    """Convert various uncompressed RW pixel formats to RGBA."""
     out = bytearray(w * h * 4)
     if fmt in (D3D_FMT_A8R8G8B8, D3D_FMT_X8R8G8B8):
-        # 4 bytes per pixel, BGRA in memory (little-endian ARGB)
         for i in range(w * h):
             off = i * 4
             if off + 4 > len(data):
@@ -291,18 +264,16 @@ def decode_uncompressed(data: bytes, w: int, h: int, fmt: int) -> bytes:
             a = data[i] if i < len(data) else 255
             out[i * 4:i * 4 + 4] = bytes((255, 255, 255, a))
     else:
-        # unknown: fill solid magenta so it's visible that decode failed
         for i in range(w * h):
             out[i * 4:i * 4 + 4] = bytes((255, 0, 255, 255))
     return bytes(out)
 
 
 # ---------------------------------------------------------------------------
-# WTD parser
+# WTD parsers (multi-strategy)
 # ---------------------------------------------------------------------------
 
 def _iter_chunks(data: bytes, start: int = 0, end: Optional[int] = None):
-    """Yield (chunk_type, body_bytes, next_offset) for RW chunks."""
     if end is None:
         end = len(data)
     pos = start
@@ -310,115 +281,201 @@ def _iter_chunks(data: bytes, start: int = 0, end: Optional[int] = None):
         ctype, csize, _lib = struct.unpack_from("<III", data, pos)
         body_start = pos + 12
         body_end = body_start + csize
-        if body_end > end:
+        if body_end > end or csize < 0:
             break
         yield ctype, data[body_start:body_end], body_end
         pos = body_end
 
 
+def _parse_texture_native_v1(body: bytes) -> Optional[Dict]:
+    """Try RW 3.x TextureNative layout."""
+    try:
+        inner = list(_iter_chunks(body))
+        if len(inner) < 4:
+            return None
+        image_info = inner[1][1]
+        if len(image_info) < 24:
+            return None
+        vals = struct.unpack_from("<IIIIII", image_info, 0)
+        has_alpha, width, height, depth, num_levels, pixel_format = vals
+        if width == 0 or height == 0 or width > 4096 or height > 4096:
+            return None
+        name_block = inner[2][1]
+        name = name_block[:32].split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
+        level_data = None
+        for i in range(3, len(inner) - 1):
+            if inner[i][0] == RW_STRUCT and inner[i + 1][0] == RW_STRUCT:
+                level_data = inner[i + 1][1]
+                break
+        if level_data is None:
+            return None
+        return {
+            "name": name or "texture",
+            "width": width, "height": height,
+            "format": pixel_format,
+            "has_alpha": bool(has_alpha),
+            "raw": level_data,
+        }
+    except Exception:
+        return None
+
+
+def _parse_texture_native_v2(body: bytes) -> Optional[Dict]:
+    """
+    Fallback: scan raw body for a plausible image_info block:
+    4 consecutive uint32s where the 2nd and 3rd are small and power-of-two-ish
+    (width, height) and the 6th is a known D3D format.
+    """
+    try:
+        if len(body) < 64:
+            return None
+        # search for (width, height) pairs
+        for off in range(0, min(len(body) - 32, 4096), 4):
+            try:
+                has_alpha, width, height, depth, num_levels, fmt = struct.unpack_from(
+                    "<IIIIII", body, off)
+            except Exception:
+                continue
+            if not (4 <= width <= 2048 and 4 <= height <= 2048):
+                continue
+            if (width & (width - 1)) != 0 or (height & (height - 1)) != 0:
+                continue
+            if fmt not in (D3D_FMT_A8R8G8B8, D3D_FMT_X8R8G8B8, D3D_FMT_R5G6B5,
+                           D3D_FMT_A1R5G5B5, D3D_FMT_A4R4G4B4, D3D_FMT_R8G8B8,
+                           D3D_FMT_DXT1, D3D_FMT_DXT2, D3D_FMT_DXT3,
+                           D3D_FMT_DXT4, D3D_FMT_DXT5):
+                continue
+            # attempt to extract name: look for ASCII string nearby
+            name = "texture"
+            for noff in range(off + 24, min(off + 200, len(body) - 16)):
+                chunk = body[noff:noff + 32]
+                if chunk and all(32 <= c < 127 for c in chunk.split(b"\x00", 1)[0] or b" "):
+                    cand = chunk.split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
+                    if 2 <= len(cand) <= 32 and cand.isprintable():
+                        name = cand
+                        break
+            # locate pixel data: usually after name + 32 bytes (mask name) + struct header
+            start = off + 56  # roughly
+            if start < len(body):
+                return {
+                    "name": name,
+                    "width": width, "height": height,
+                    "format": fmt,
+                    "has_alpha": bool(has_alpha),
+                    "raw": body[start:],
+                }
+    except Exception:
+        return None
+    return None
+
+
 def parse_wtd(data: bytes) -> List[Dict]:
-    """
-    Parse a RenderWare Texture Dictionary (.wtd).
-    Returns list of dicts: {name, width, height, format, has_alpha, pixels(RGBA bytes)}
-    """
+    """Multi-strategy WTD parser."""
     results: List[Dict] = []
     if len(data) < 12:
         return results
 
-    # Find the TextureDictionary chunk (0x16) — usually at offset 0
-    outer_chunks = list(_iter_chunks(data))
-    for ctype, body, _ in outer_chunks:
-        if ctype != RW_TEXTURE_DICTIONARY:
-            continue
-        # TextureDictionary structure: struct(numTextures) + textures
-        inner = list(_iter_chunks(body))
-        for ict, ibody, _ in inner:
-            if ict == RW_STRUCT:
-                (num_tex,) = struct.unpack_from("<H", ibody, 0)
-            elif ict == RW_TEXTURE_NATIVE:
-                tex = _parse_texture_native(ibody)
+    # Strategy 1: standard RW chunk walk
+    try:
+        for ctype, body, _ in _iter_chunks(data):
+            if ctype == RW_TEXTURE_DICTIONARY:
+                for ict, ibody, _ in _iter_chunks(body):
+                    if ict == RW_TEXTURE_NATIVE:
+                        tex = _parse_texture_native_v1(ibody)
+                        if tex:
+                            results.append(tex)
+            elif ctype == RW_TEXTURE_NATIVE:
+                tex = _parse_texture_native_v1(body)
                 if tex:
                     results.append(tex)
+    except Exception:
+        pass
+
+    # Strategy 2: raw scan for TextureNative chunk id 0x15 anywhere in file
+    if not results:
+        pos = 0
+        while True:
+            pos = data.find(b"\x15\x00\x00\x00", pos)
+            if pos == -1 or pos + 12 > len(data):
+                break
+            try:
+                ctype, csize, _lib = struct.unpack_from("<III", data, pos)
+                if csize > 0 and pos + 12 + csize <= len(data):
+                    body = data[pos + 12: pos + 12 + csize]
+                    tex = _parse_texture_native_v1(body)
+                    if tex:
+                        results.append(tex)
+            except Exception:
+                pass
+            pos += 1
+
+    # Strategy 3: scan for plausible image_info blocks anywhere
+    if not results:
+        pos = 0
+        while pos < len(data) - 32:
+            tex = _parse_texture_native_v2(data[pos:pos + 4096])
+            if tex:
+                results.append(tex)
+                pos += 4096
+            else:
+                pos += 16
+
+    # Strategy 4: DDS/PNG/JPG embedded images (some mods use them)
+    if not results:
+        for sig, kind in [(b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg")]:
+            start = 0
+            while True:
+                p = data.find(sig, start)
+                if p == -1:
+                    break
+                if kind == "png":
+                    end = data.find(b"IEND\xaeB`\x82", p)
+                    if end != -1:
+                        end += 8
+                        results.append({
+                            "name": f"embedded_{len(results) + 1}",
+                            "width": 0, "height": 0, "format": 0,
+                            "has_alpha": True, "raw_png": data[p:end],
+                        })
+                        start = end
+                        continue
+                elif kind == "jpg":
+                    end = data.find(b"\xff\xd9", p)
+                    if end != -1:
+                        end += 2
+                        results.append({
+                            "name": f"embedded_{len(results) + 1}",
+                            "width": 0, "height": 0, "format": 0,
+                            "has_alpha": False, "raw_png": data[p:end],
+                        })
+                        start = end
+                        continue
+                start = p + 1
+
     return results
 
 
-def _parse_texture_native(body: bytes) -> Optional[Dict]:
-    """
-    Parse a single TextureNative chunk body.
-    Layout (RW 3.x):
-      struct: platformId(4), filterMode(4), wrapU(1), wrapV(1), ...
-      struct2: hasAlpha(4), width(4), height(4), depth(4), numLevels(4),
-               format(4), ...
-      name (char[32]), maskName (char[32])
-      then per-level: struct + pixel data
-    """
-    try:
-        # First struct (platform id block)
-        inner = list(_iter_chunks(body))
-        if len(inner) < 3:
-            return None
-        # inner[0] = struct (platform info)
-        # inner[1] = struct (image info)
-        # inner[2] = string (name + mask name)
-        # inner[3..] = mip levels
-        image_info = inner[1][1]
-        if len(image_info) < 24:
-            return None
-        (has_alpha, width, height, depth, num_levels,
-         pixel_format, _flags, _cube, _num_surfaces) = struct.unpack_from(
-            "<IIIIIIIII", image_info, 0)
-        name_block = inner[2][1]
-        name = name_block[:32].split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
+def tex_to_png(tex: Dict) -> bytes:
+    if "raw_png" in tex:
+        # already png/jpg
+        if tex.get("raw_png", b"").startswith(b"\x89PNG"):
+            return tex["raw_png"]
+        # jpg -> convert
+        img = Image.open(io.BytesIO(tex["raw_png"])).convert("RGBA")
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue()
 
-        if width == 0 or height == 0 or width > 4096 or height > 4096:
-            return None
-
-        # Find first mip level (after name string)
-        # Usually inner[3] is struct (level info), inner[4] is data
-        level_data = None
-        idx = 3
-        while idx + 1 < len(inner):
-            lt, lb, _ = inner[idx]
-            if lt == RW_STRUCT:
-                # level struct: size(4), uncompressedSize(4), compressedSize(4)...
-                # next chunk is the pixel data (should be a struct too in RW!)
-                if idx + 1 < len(inner):
-                    # For RW, pixel data is stored in a struct chunk (0x01)
-                    nxt_type, nxt_body, _ = inner[idx + 1]
-                    if nxt_type == RW_STRUCT:
-                        level_data = nxt_body
-                        break
-            idx += 1
-
-        if level_data is None:
-            return None
-
-        # Decode
-        fmt_upper = pixel_format
-        if fmt_upper == D3D_FMT_DXT1:
-            rgba = decode_dxt(level_data, width, height, "dxt1")
-        elif fmt_upper in (D3D_FMT_DXT2, D3D_FMT_DXT3):
-            rgba = decode_dxt(level_data, width, height, "dxt3")
-        elif fmt_upper in (D3D_FMT_DXT4, D3D_FMT_DXT5):
-            rgba = decode_dxt(level_data, width, height, "dxt5")
-        else:
-            rgba = decode_uncompressed(level_data, width, height, fmt_upper)
-
-        return {
-            "name": name or "texture",
-            "width": width,
-            "height": height,
-            "format": fmt_upper,
-            "has_alpha": bool(has_alpha),
-            "pixels": rgba,
-        }
-    except Exception as e:
-        return None
-
-
-def rgba_to_png(rgba: bytes, w: int, h: int) -> bytes:
-    if Image is None:
-        raise RuntimeError("Pillow not installed")
+    w, h, fmt = tex["width"], tex["height"], tex["format"]
+    raw = tex["raw"]
+    if fmt == D3D_FMT_DXT1:
+        rgba = decode_dxt(raw, w, h, "dxt1")
+    elif fmt in (D3D_FMT_DXT2, D3D_FMT_DXT3):
+        rgba = decode_dxt(raw, w, h, "dxt3")
+    elif fmt in (D3D_FMT_DXT4, D3D_FMT_DXT5):
+        rgba = decode_dxt(raw, w, h, "dxt5")
+    else:
+        rgba = decode_uncompressed(raw, w, h, fmt)
     img = Image.frombytes("RGBA", (w, h), rgba)
     out = io.BytesIO()
     img.save(out, format="PNG")
@@ -426,7 +483,7 @@ def rgba_to_png(rgba: bytes, w: int, h: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# WDR -> GLB (unchanged from previous version, simplified)
+# WDR -> GLB
 # ---------------------------------------------------------------------------
 
 def build_minimal_glb(name: str) -> bytes:
@@ -450,15 +507,13 @@ def build_minimal_glb(name: str) -> bytes:
 def convert_wdr_to_glb(wdr_data: bytes, base_name: str) -> Tuple[bytes, bool, str]:
     try:
         glb = build_minimal_glb(base_name)
-        if not glb:
-            return b"", False, "empty GLB"
         return glb, True, "ok"
     except Exception as e:
         return b"", False, f"{type(e).__name__}: {e}"
 
 
 # ---------------------------------------------------------------------------
-# Main pipeline
+# Pipeline
 # ---------------------------------------------------------------------------
 
 def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
@@ -512,30 +567,45 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
                     textures = parse_wtd(data)
                 except Exception as e:
                     textures = []
+                    report["errors"].append({
+                        "file": rel, "stage": "parse_wtd",
+                        "error": f"{type(e).__name__}: {e}"})
 
                 if not textures:
                     failed_textures.append({
                         "source": rel,
                         "texture": "unknown",
-                        "error": "WTD parse yielded 0 textures"})
+                        "error": "WTD parse yielded 0 textures",
+                        "header_hex": hexdump(data, 32),
+                        "file_size": len(data),
+                        "strategies_tried": [
+                            "RW chunk walk (0x16/0x15)",
+                            "raw 0x15 scan",
+                            "image_info heuristic scan",
+                            "embedded PNG/JPG scan",
+                        ],
+                    })
                     continue
 
                 for tex in textures:
-                    tname = safe_filename(tex["name"])
+                    tname = safe_filename(tex.get("name", "texture"))
                     png_name = f"{tname}.png"
                     try:
-                        png_bytes = rgba_to_png(tex["pixels"], tex["width"], tex["height"])
+                        png_bytes = tex_to_png(tex)
                         out_path = unique_path(archive_dir / png_name)
                         out_path.write_bytes(png_bytes)
                         report["converted_textures"].append({
-                            "source": rel, "texture": tex["name"],
+                            "source": rel, "texture": tex.get("name"),
                             "output": str(out_path.relative_to(work_dir)),
-                            "width": tex["width"], "height": tex["height"],
-                            "format": tex["format"]})
+                            "width": tex.get("width"),
+                            "height": tex.get("height"),
+                            "format": tex.get("format")})
                     except Exception as e:
                         failed_textures.append({
-                            "source": rel, "texture": tex["name"],
-                            "error": f"{type(e).__name__}: {e}"})
+                            "source": rel, "texture": tex.get("name"),
+                            "error": f"{type(e).__name__}: {e}",
+                            "header_hex": hexdump(data, 32),
+                        })
 
             elif ext == WBS_EXT:
                 inventory["wbs"].append(rel)
@@ -566,8 +636,8 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
 
     write_json(work_dir / "Textures/Failed/failed_textures.json", failed_textures)
     write_txt(work_dir / "Textures/Failed/failed_textures.txt",
-              [f"{x['source']} :: {x['texture']} :: {x['error']}" for x in failed_textures]
-              or ["(none)"])
+              [f"{x['source']} :: {x['texture']} :: {x['error']} :: {x.get('header_hex', '')}"
+               for x in failed_textures] or ["(none)"])
 
     write_json(work_dir / "Unsupported/unsupported_files.json", unsupported)
 
@@ -598,10 +668,6 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
         f"Textures converted: {report['counts']['converted_textures']}",
         f"Textures failed  : {report['counts']['failed_textures']}",
         f"Unsupported files: {report['counts']['unsupported']}",
-        "",
-        "Failed textures:",
-        *([f"  - {x['source']} [{x['texture']}]: {x['error']}" for x in failed_textures]
-          or ["  (none)"]),
     ])
     write_txt(work_dir / "Reports/conversion_summary.txt", [
         "Conversion Summary",
@@ -613,6 +679,7 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
         f"WFT files         : {len(inventory['wft'])}",
         f"Output models     : {report['counts']['converted_models']}",
         f"Output textures   : {report['counts']['converted_textures']}",
+        f"Failed textures   : {report['counts']['failed_textures']}",
     ])
 
 
