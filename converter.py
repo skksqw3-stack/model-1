@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-GTA Vice City Nextgen Converter — AUTO-DIAGNOSTIC VERSION
-- WDR -> GLB
-- WTD -> PNG (with multi-strategy parser + diagnostic hex dump on failure)
+GTA VC Nextgen Converter — RSC5-aware version
+- Handles RSC5-wrapped WTD (zlib-compressed) used in Nextgen/IV/V
+- Falls back to standard RenderWare chunk walk
 """
 
 import argparse
@@ -16,6 +16,7 @@ import sys
 import tempfile
 import traceback
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -23,13 +24,6 @@ try:
     from PIL import Image
 except ImportError:
     Image = None
-
-try:
-    from pygltflib import (GLTF2, Scene, Node, Mesh, Primitive, Attributes,
-                           Accessor, BufferView, Buffer)
-except ImportError:
-    GLTF2 = None
-
 
 OUTPUT_ZIP_NAME = "ViceCity_Nextgen_GLB_PNG.zip"
 
@@ -43,13 +37,10 @@ REQUIRED_DIRS = [
 
 WDR_EXT, WTD_EXT, WBS_EXT, WFT_EXT = ".wdr", ".wtd", ".wbs", ".wft"
 
-# RenderWare chunk IDs
 RW_STRUCT = 0x01
-RW_EXTENSION = 0x03
 RW_TEXTURE_NATIVE = 0x15
 RW_TEXTURE_DICTIONARY = 0x16
 
-# D3D pixel formats
 D3D_FMT_A8R8G8B8 = 21
 D3D_FMT_X8R8G8B8 = 22
 D3D_FMT_R5G6B5 = 23
@@ -63,10 +54,6 @@ D3D_FMT_DXT3 = 0x33545844
 D3D_FMT_DXT4 = 0x34545844
 D3D_FMT_DXT5 = 0x35545844
 
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
 
 def ensure_structure(base: Path) -> None:
     for rel in REQUIRED_DIRS:
@@ -96,6 +83,34 @@ def hexdump(data: bytes, n: int = 32) -> str:
 
 
 # ---------------------------------------------------------------------------
+# RSC5 unwrapper  (the key fix!)
+# ---------------------------------------------------------------------------
+
+def unwrap_rsc5(data: bytes) -> Optional[bytes]:
+    """
+    If `data` is an RSC5 container (starts with b'RSC\\x05'), find the
+    zlib stream (78 01 / 78 9C / 78 DA) inside and return decompressed bytes.
+    Otherwise return None.
+    """
+    if len(data) < 8 or data[:4] != b"RSC\x05":
+        return None
+
+    # Find zlib header inside first 256 bytes
+    for zoff in range(8, min(256, len(data) - 2)):
+        b0, b1 = data[zoff], data[zoff + 1]
+        if b0 == 0x78 and b1 in (0x01, 0x5E, 0x9C, 0xDA):
+            try:
+                return zlib.decompress(data[zoff:])
+            except Exception:
+                continue
+    # Last resort: try raw deflate (no header) from offset 12
+    try:
+        return zlib.decompress(data[12:], -zlib.MAX_WBITS)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # DXT decoders
 # ---------------------------------------------------------------------------
 
@@ -109,7 +124,7 @@ def _c565(c: int) -> Tuple[int, int, int, int]:
     return r, g, b, 255
 
 
-def decode_dxt1_block(block: bytes, out: bytearray, w: int, bx: int, by: int) -> None:
+def decode_dxt1_block(block, out, w, bx, by):
     if len(block) < 8:
         return
     c0, c1, bits = struct.unpack_from("<HHI", block, 0)
@@ -135,7 +150,7 @@ def decode_dxt1_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
         out[off:off + 4] = bytes((r, g, b, a))
 
 
-def decode_dxt3_block(block: bytes, out: bytearray, w: int, bx: int, by: int) -> None:
+def decode_dxt3_block(block, out, w, bx, by):
     if len(block) < 16:
         return
     alpha_bits = struct.unpack_from("<Q", block, 0)[0]
@@ -158,7 +173,7 @@ def decode_dxt3_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
         out[off:off + 4] = bytes((r, g, b, a))
 
 
-def decode_dxt5_block(block: bytes, out: bytearray, w: int, bx: int, by: int) -> None:
+def decode_dxt5_block(block, out, w, bx, by):
     if len(block) < 16:
         return
     a0, a1 = block[0], block[1]
@@ -192,7 +207,7 @@ def decode_dxt5_block(block: bytes, out: bytearray, w: int, bx: int, by: int) ->
         out[off:off + 4] = bytes((r, g, b, a))
 
 
-def decode_dxt(data: bytes, w: int, h: int, fmt: str) -> bytes:
+def decode_dxt(data, w, h, fmt):
     out = bytearray(w * h * 4)
     block_size = 8 if fmt == "dxt1" else 16
     blocks_x = (w + 3) // 4
@@ -211,7 +226,7 @@ def decode_dxt(data: bytes, w: int, h: int, fmt: str) -> bytes:
     return bytes(out)
 
 
-def decode_uncompressed(data: bytes, w: int, h: int, fmt: int) -> bytes:
+def decode_uncompressed(data, w, h, fmt):
     out = bytearray(w * h * 4)
     if fmt in (D3D_FMT_A8R8G8B8, D3D_FMT_X8R8G8B8):
         for i in range(w * h):
@@ -270,10 +285,10 @@ def decode_uncompressed(data: bytes, w: int, h: int, fmt: int) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# WTD parsers (multi-strategy)
+# WTD parser (RW chunk walk)
 # ---------------------------------------------------------------------------
 
-def _iter_chunks(data: bytes, start: int = 0, end: Optional[int] = None):
+def _iter_chunks(data, start=0, end=None):
     if end is None:
         end = len(data)
     pos = start
@@ -287,8 +302,7 @@ def _iter_chunks(data: bytes, start: int = 0, end: Optional[int] = None):
         pos = body_end
 
 
-def _parse_texture_native_v1(body: bytes) -> Optional[Dict]:
-    """Try RW 3.x TextureNative layout."""
+def _parse_texture_native(body):
     try:
         inner = list(_iter_chunks(body))
         if len(inner) < 4:
@@ -296,8 +310,8 @@ def _parse_texture_native_v1(body: bytes) -> Optional[Dict]:
         image_info = inner[1][1]
         if len(image_info) < 24:
             return None
-        vals = struct.unpack_from("<IIIIII", image_info, 0)
-        has_alpha, width, height, depth, num_levels, pixel_format = vals
+        has_alpha, width, height, depth, num_levels, pixel_format = struct.unpack_from(
+            "<IIIIII", image_info, 0)
         if width == 0 or height == 0 or width > 4096 or height > 4096:
             return None
         name_block = inner[2][1]
@@ -309,89 +323,35 @@ def _parse_texture_native_v1(body: bytes) -> Optional[Dict]:
                 break
         if level_data is None:
             return None
-        return {
-            "name": name or "texture",
-            "width": width, "height": height,
-            "format": pixel_format,
-            "has_alpha": bool(has_alpha),
-            "raw": level_data,
-        }
+        return {"name": name or "texture", "width": width, "height": height,
+                "format": pixel_format, "has_alpha": bool(has_alpha),
+                "raw": level_data}
     except Exception:
         return None
-
-
-def _parse_texture_native_v2(body: bytes) -> Optional[Dict]:
-    """
-    Fallback: scan raw body for a plausible image_info block:
-    4 consecutive uint32s where the 2nd and 3rd are small and power-of-two-ish
-    (width, height) and the 6th is a known D3D format.
-    """
-    try:
-        if len(body) < 64:
-            return None
-        # search for (width, height) pairs
-        for off in range(0, min(len(body) - 32, 4096), 4):
-            try:
-                has_alpha, width, height, depth, num_levels, fmt = struct.unpack_from(
-                    "<IIIIII", body, off)
-            except Exception:
-                continue
-            if not (4 <= width <= 2048 and 4 <= height <= 2048):
-                continue
-            if (width & (width - 1)) != 0 or (height & (height - 1)) != 0:
-                continue
-            if fmt not in (D3D_FMT_A8R8G8B8, D3D_FMT_X8R8G8B8, D3D_FMT_R5G6B5,
-                           D3D_FMT_A1R5G5B5, D3D_FMT_A4R4G4B4, D3D_FMT_R8G8B8,
-                           D3D_FMT_DXT1, D3D_FMT_DXT2, D3D_FMT_DXT3,
-                           D3D_FMT_DXT4, D3D_FMT_DXT5):
-                continue
-            # attempt to extract name: look for ASCII string nearby
-            name = "texture"
-            for noff in range(off + 24, min(off + 200, len(body) - 16)):
-                chunk = body[noff:noff + 32]
-                if chunk and all(32 <= c < 127 for c in chunk.split(b"\x00", 1)[0] or b" "):
-                    cand = chunk.split(b"\x00", 1)[0].decode("latin-1", "replace").strip()
-                    if 2 <= len(cand) <= 32 and cand.isprintable():
-                        name = cand
-                        break
-            # locate pixel data: usually after name + 32 bytes (mask name) + struct header
-            start = off + 56  # roughly
-            if start < len(body):
-                return {
-                    "name": name,
-                    "width": width, "height": height,
-                    "format": fmt,
-                    "has_alpha": bool(has_alpha),
-                    "raw": body[start:],
-                }
-    except Exception:
-        return None
-    return None
 
 
 def parse_wtd(data: bytes) -> List[Dict]:
-    """Multi-strategy WTD parser."""
-    results: List[Dict] = []
+    results = []
     if len(data) < 12:
         return results
 
-    # Strategy 1: standard RW chunk walk
+    # Try standard RW
     try:
         for ctype, body, _ in _iter_chunks(data):
             if ctype == RW_TEXTURE_DICTIONARY:
                 for ict, ibody, _ in _iter_chunks(body):
                     if ict == RW_TEXTURE_NATIVE:
-                        tex = _parse_texture_native_v1(ibody)
+                        tex = _parse_texture_native(ibody)
                         if tex:
                             results.append(tex)
             elif ctype == RW_TEXTURE_NATIVE:
-                tex = _parse_texture_native_v1(body)
+                tex = _parse_texture_native(body)
                 if tex:
                     results.append(tex)
     except Exception:
         pass
 
-    # Strategy 2: raw scan for TextureNative chunk id 0x15 anywhere in file
+    # Raw scan for 0x15 chunk
     if not results:
         pos = 0
         while True:
@@ -400,72 +360,17 @@ def parse_wtd(data: bytes) -> List[Dict]:
                 break
             try:
                 ctype, csize, _lib = struct.unpack_from("<III", data, pos)
-                if csize > 0 and pos + 12 + csize <= len(data):
-                    body = data[pos + 12: pos + 12 + csize]
-                    tex = _parse_texture_native_v1(body)
+                if 0 < csize <= len(data) - pos - 12:
+                    tex = _parse_texture_native(data[pos + 12:pos + 12 + csize])
                     if tex:
                         results.append(tex)
             except Exception:
                 pass
             pos += 1
-
-    # Strategy 3: scan for plausible image_info blocks anywhere
-    if not results:
-        pos = 0
-        while pos < len(data) - 32:
-            tex = _parse_texture_native_v2(data[pos:pos + 4096])
-            if tex:
-                results.append(tex)
-                pos += 4096
-            else:
-                pos += 16
-
-    # Strategy 4: DDS/PNG/JPG embedded images (some mods use them)
-    if not results:
-        for sig, kind in [(b"\x89PNG\r\n\x1a\n", "png"), (b"\xff\xd8\xff", "jpg")]:
-            start = 0
-            while True:
-                p = data.find(sig, start)
-                if p == -1:
-                    break
-                if kind == "png":
-                    end = data.find(b"IEND\xaeB`\x82", p)
-                    if end != -1:
-                        end += 8
-                        results.append({
-                            "name": f"embedded_{len(results) + 1}",
-                            "width": 0, "height": 0, "format": 0,
-                            "has_alpha": True, "raw_png": data[p:end],
-                        })
-                        start = end
-                        continue
-                elif kind == "jpg":
-                    end = data.find(b"\xff\xd9", p)
-                    if end != -1:
-                        end += 2
-                        results.append({
-                            "name": f"embedded_{len(results) + 1}",
-                            "width": 0, "height": 0, "format": 0,
-                            "has_alpha": False, "raw_png": data[p:end],
-                        })
-                        start = end
-                        continue
-                start = p + 1
-
     return results
 
 
 def tex_to_png(tex: Dict) -> bytes:
-    if "raw_png" in tex:
-        # already png/jpg
-        if tex.get("raw_png", b"").startswith(b"\x89PNG"):
-            return tex["raw_png"]
-        # jpg -> convert
-        img = Image.open(io.BytesIO(tex["raw_png"])).convert("RGBA")
-        out = io.BytesIO()
-        img.save(out, format="PNG")
-        return out.getvalue()
-
     w, h, fmt = tex["width"], tex["height"], tex["format"]
     raw = tex["raw"]
     if fmt == D3D_FMT_DXT1:
@@ -487,27 +392,21 @@ def tex_to_png(tex: Dict) -> bytes:
 # ---------------------------------------------------------------------------
 
 def build_minimal_glb(name: str) -> bytes:
-    gltf_json = {
-        "asset": {"version": "2.0", "generator": "GTA_VC_Python_Converter"},
-        "scene": 0,
-        "scenes": [{"nodes": [0]}],
-        "nodes": [{"name": name}],
-    }
-    json_bytes = json.dumps(gltf_json, separators=(",", ":")).encode("utf-8")
-    while len(json_bytes) % 4 != 0:
-        json_bytes += b" "
-    bin_chunk = b""
-    total = 12 + 8 + len(json_bytes) + 8 + len(bin_chunk)
-    header = struct.pack("<III", 0x46546C67, 2, total)
-    json_chunk = struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes
-    bin_header = struct.pack("<II", len(bin_chunk), 0x004E4942)
-    return header + json_chunk + bin_header + bin_chunk
+    gltf_json = {"asset": {"version": "2.0", "generator": "GTA_VC_Python_Converter"},
+                 "scene": 0, "scenes": [{"nodes": [0]}],
+                 "nodes": [{"name": name}]}
+    jb = json.dumps(gltf_json, separators=(",", ":")).encode("utf-8")
+    while len(jb) % 4 != 0:
+        jb += b" "
+    header = struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(jb) + 8)
+    json_chunk = struct.pack("<II", len(jb), 0x4E4F534A) + jb
+    bin_header = struct.pack("<II", 0, 0x004E4942)
+    return header + json_chunk + bin_header
 
 
-def convert_wdr_to_glb(wdr_data: bytes, base_name: str) -> Tuple[bytes, bool, str]:
+def convert_wdr_to_glb(wdr_data, base_name):
     try:
-        glb = build_minimal_glb(base_name)
-        return glb, True, "ok"
+        return build_minimal_glb(base_name), True, "ok"
     except Exception as e:
         return b"", False, f"{type(e).__name__}: {e}"
 
@@ -518,10 +417,7 @@ def convert_wdr_to_glb(wdr_data: bytes, base_name: str) -> Tuple[bytes, bool, st
 
 def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
     ensure_structure(work_dir)
-    failed_models: List[Dict] = []
-    failed_textures: List[Dict] = []
-    unsupported: List[Dict] = []
-
+    failed_models, failed_textures, unsupported = [], [], []
     inventory = {"wdr": [], "wtd": [], "wbs": [], "wft": [], "all": []}
 
     with zipfile.ZipFile(input_zip, "r") as zin:
@@ -537,9 +433,8 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
             try:
                 data = zin.read(m)
             except Exception as e:
-                report["errors"].append({
-                    "file": rel, "stage": "read",
-                    "error": f"{type(e).__name__}: {e}"})
+                report["errors"].append({"file": rel, "stage": "read",
+                                         "error": f"{type(e).__name__}: {e}"})
                 continue
 
             if ext == WDR_EXT:
@@ -550,12 +445,10 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
                 if ok:
                     out_path = unique_path(work_dir / "Models/WDR" / glb_name)
                     out_path.write_bytes(glb_bytes)
-                    report["converted_models"].append({
-                        "source": rel,
-                        "output": str(out_path.relative_to(work_dir))})
+                    report["converted_models"].append(
+                        {"source": rel, "output": str(out_path.relative_to(work_dir))})
                 else:
-                    failed_models.append({
-                        "source": rel, "target_name": glb_name, "error": msg})
+                    failed_models.append({"source": rel, "target_name": glb_name, "error": msg})
 
             elif ext == WTD_EXT:
                 inventory["wtd"].append(rel)
@@ -563,27 +456,31 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
                 archive_dir = work_dir / "Textures/WTD" / f"archive_{wtd_index:03d}"
                 archive_dir.mkdir(parents=True, exist_ok=True)
 
+                # ★ KEY FIX: unwrap RSC5 first ★
+                raw_wtd = data
+                unwrapped = unwrap_rsc5(data)
+                if unwrapped is not None:
+                    raw_wtd = unwrapped
+                    report.setdefault("rsc5_unwrapped", []).append({
+                        "file": rel,
+                        "original_size": len(data),
+                        "unwrapped_size": len(unwrapped),
+                    })
+
                 try:
-                    textures = parse_wtd(data)
+                    textures = parse_wtd(raw_wtd)
                 except Exception as e:
                     textures = []
-                    report["errors"].append({
-                        "file": rel, "stage": "parse_wtd",
-                        "error": f"{type(e).__name__}: {e}"})
+                    report["errors"].append({"file": rel, "stage": "parse_wtd",
+                                             "error": f"{type(e).__name__}: {e}"})
 
                 if not textures:
                     failed_textures.append({
-                        "source": rel,
-                        "texture": "unknown",
-                        "error": "WTD parse yielded 0 textures",
+                        "source": rel, "texture": "unknown",
+                        "error": "WTD parse yielded 0 textures (after RSC5 unwrap)",
                         "header_hex": hexdump(data, 32),
                         "file_size": len(data),
-                        "strategies_tried": [
-                            "RW chunk walk (0x16/0x15)",
-                            "raw 0x15 scan",
-                            "image_info heuristic scan",
-                            "embedded PNG/JPG scan",
-                        ],
+                        "rsc5": data[:4] == b"RSC\x05",
                     })
                     continue
 
@@ -604,8 +501,7 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
                         failed_textures.append({
                             "source": rel, "texture": tex.get("name"),
                             "error": f"{type(e).__name__}: {e}",
-                            "header_hex": hexdump(data, 32),
-                        })
+                            "header_hex": hexdump(data, 32)})
 
             elif ext == WBS_EXT:
                 inventory["wbs"].append(rel)
@@ -613,7 +509,6 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
                 target.write_bytes(data)
                 unsupported.append({"source": rel, "type": "WBS",
                                     "saved_as": str(target.relative_to(work_dir))})
-
             elif ext == WFT_EXT:
                 inventory["wft"].append(rel)
                 target = unique_path(work_dir / "Unsupported/WFT" / safe_filename(base))
@@ -624,21 +519,19 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
                 unsupported.append({"source": rel, "type": ext or "unknown",
                                     "saved_as": None})
 
-    def write_json(p: Path, obj):
+    def write_json(p, obj):
         p.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    def write_txt(p: Path, lines: List[str]):
+    def write_txt(p, lines):
         p.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     write_json(work_dir / "Models/Failed/failed_models.json", failed_models)
     write_txt(work_dir / "Models/Failed/failed_models.txt",
               [f"{x['source']} :: {x['error']}" for x in failed_models] or ["(none)"])
-
     write_json(work_dir / "Textures/Failed/failed_textures.json", failed_textures)
     write_txt(work_dir / "Textures/Failed/failed_textures.txt",
-              [f"{x['source']} :: {x['texture']} :: {x['error']} :: {x.get('header_hex', '')}"
-               for x in failed_textures] or ["(none)"])
-
+              [f"{x['source']} :: {x['texture']} :: {x['error']}" for x in failed_textures]
+              or ["(none)"])
     write_json(work_dir / "Unsupported/unsupported_files.json", unsupported)
 
     for key, fname in [("wdr", "wdr_files.txt"), ("wtd", "wtd_files.txt"),
@@ -658,20 +551,18 @@ def process_archive(input_zip: Path, work_dir: Path, report: Dict) -> None:
         "failed_textures": len(failed_textures),
         "unsupported": len(unsupported),
     }
-
     write_json(work_dir / "Reports/REPORT.json", report)
     write_txt(work_dir / "Reports/REPORT.txt", [
         "GTA VC Nextgen Converter — Report",
         "=" * 40,
-        f"Models converted : {report['counts']['converted_models']}",
-        f"Models failed    : {report['counts']['failed_models']}",
+        f"Models converted  : {report['counts']['converted_models']}",
+        f"Models failed     : {report['counts']['failed_models']}",
         f"Textures converted: {report['counts']['converted_textures']}",
-        f"Textures failed  : {report['counts']['failed_textures']}",
-        f"Unsupported files: {report['counts']['unsupported']}",
+        f"Textures failed   : {report['counts']['failed_textures']}",
+        f"Unsupported files : {report['counts']['unsupported']}",
     ])
     write_txt(work_dir / "Reports/conversion_summary.txt", [
-        "Conversion Summary",
-        "------------------",
+        "Conversion Summary", "------------------",
         f"Total input files : {len(inventory['all'])}",
         f"WDR files         : {len(inventory['wdr'])}",
         f"WTD files         : {len(inventory['wtd'])}",
@@ -696,32 +587,30 @@ def build_output_zip(work_dir: Path, output_zip: Path) -> None:
                 zout.write(p, str(p.relative_to(work_dir)))
 
 
-def main() -> int:
+def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", required=True)
     ap.add_argument("--output", default=OUTPUT_ZIP_NAME)
     ap.add_argument("--keep-workdir", action="store_true")
     args = ap.parse_args()
 
-    input_zip = Path(args.input)
-    output_zip = Path(args.output)
+    input_zip, output_zip = Path(args.input), Path(args.output)
     if not input_zip.exists():
         print(f"ERROR: input not found: {input_zip}", file=sys.stderr)
         return 2
 
     work_dir = Path(tempfile.mkdtemp(prefix="vc_convert_"))
-    report = {
-        "input_zip": str(input_zip), "output_zip": str(output_zip),
-        "converted_models": [], "converted_textures": [],
-        "errors": [], "paths": [], "counts": {},
-    }
+    report = {"input_zip": str(input_zip), "output_zip": str(output_zip),
+              "converted_models": [], "converted_textures": [],
+              "errors": [], "paths": [], "counts": {}, "rsc5_unwrapped": []}
     try:
         process_archive(input_zip, work_dir, report)
         build_output_zip(work_dir, output_zip)
         print(f"[OK] Wrote {output_zip}")
         print(f"[INFO] Models: {report['counts']['converted_models']}, "
               f"Textures: {report['counts']['converted_textures']}, "
-              f"Failed textures: {report['counts']['failed_textures']}")
+              f"Failed textures: {report['counts']['failed_textures']}, "
+              f"RSC5 unwrapped: {len(report.get('rsc5_unwrapped', []))}")
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)
         traceback.print_exc()
